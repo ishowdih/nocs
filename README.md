@@ -190,4 +190,4 @@ tests/           End-to-end CLI and per-language fixtures
 
 ## License
 
-Licensed under MIT OR Apache-2.0.
+Licensed under MIT 
