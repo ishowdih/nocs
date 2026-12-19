@@ -1,0 +1,47 @@
+[package]
+name = "nocs"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "nocs (no closed source) — detect the language of a binary and decompile it back into readable source code"
+license = "MIT OR Apache-2.0"
+repository = "https://example.invalid/nocs"
+publish = false
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4.6", features = ["derive"] }
+cpp_demangle = { version = "0.6", default-features = false, features = ["std"] }
+iced-x86 = { version = "1.22", default-features = false, features = ["std", "decoder", "instr_info", "intel", "fast_fmt"] }
+object = { version = "0.41", default-features = false, features = ["read", "std"] }
+rustc-demangle = "0.1"
+thiserror = "2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[[bin]]
+name = "nocs"
+path = "src/main.rs"
+doctest = true
+test = true
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+must_use_candidate = "allow"
+doc_markdown = "allow"
+too_many_lines = "allow"
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"
+cast_possible_wrap = "allow"
+cast_lossless = "allow"
+similar_names = "allow"
+struct_excessive_bools = "allow"
+wildcard_imports = "allow"
