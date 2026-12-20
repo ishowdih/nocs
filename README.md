@@ -31,7 +31,9 @@ It is intended for interoperability, malware triage, legacy-code recovery, and l
 
 Requires Rust 1.85 or newer.
 
-```sh
+```bash
+git clone htts://githyb.com/ishowdih/nocs.git
+cd nocs
 cargo build --release
 ```
 
