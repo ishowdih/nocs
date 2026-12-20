@@ -265,10 +265,17 @@ fn add_pe_pdata(image: &BinaryImage, candidates: &mut BTreeMap<u64, Candidate>) 
     let Some(section) = image.sections.iter().find(|section| section.name == ".pdata") else {
         return;
     };
-    for entry in section.data.chunks_exact(12).take(65_536) {
+    // PE32 .pdata entries are 8-byte (BeginAddress, EndAddress) records;
+    // PE32+ entries are 12 bytes and include UnwindInfoAddress.
+    let entry_size = if image.bits == 32 { 8 } else { 12 };
+    for entry in section.data.chunks_exact(entry_size).take(65_536) {
         let begin = u32::from_le_bytes([entry[0], entry[1], entry[2], entry[3]]);
         let end = u32::from_le_bytes([entry[4], entry[5], entry[6], entry[7]]);
-        let unwind = u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]);
+        let unwind = if entry_size == 12 {
+            u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]])
+        } else {
+            1
+        };
         if begin == 0 || end <= begin || unwind == 0 || end - begin > 0x10_0000 {
             continue;
         }
@@ -313,26 +320,28 @@ fn read_encoded(
     let format = encoding & 0x0f;
     let size = encoded_size(encoding, pointer_size)?;
     let bytes = data.get(offset..offset.checked_add(size)?)?;
-    let raw: i64 = match format {
+    let delta: u64 = match format {
+        // absptr and udataN are unsigned absolute/relative values.
         0x00 => {
             if size == 8 {
-                i64::from_le_bytes(bytes.try_into().ok()?)
+                u64::from_le_bytes(bytes.try_into().ok()?)
             } else {
-                i64::from(i32::from_le_bytes(bytes.try_into().ok()?))
+                u64::from(u32::from_le_bytes(bytes.try_into().ok()?))
             }
         }
-        0x02 => i64::from(i16::from_le_bytes(bytes.try_into().ok()?)),
-        0x03 => i64::from(i32::from_le_bytes(bytes.try_into().ok()?)),
-        0x04 => i64::from_le_bytes(bytes.try_into().ok()?),
-        0x0a => i64::from(i16::from_le_bytes(bytes.try_into().ok()?)),
-        0x0b => i64::from(i32::from_le_bytes(bytes.try_into().ok()?)),
-        0x0c => i64::from_le_bytes(bytes.try_into().ok()?),
+        0x02 => u64::from(u16::from_le_bytes(bytes.try_into().ok()?)),
+        0x03 => u64::from(u32::from_le_bytes(bytes.try_into().ok()?)),
+        0x04 => u64::from_le_bytes(bytes.try_into().ok()?),
+        // sdataN are signed; two's-complement wrapping gives the right delta.
+        0x0a => i64::from(i16::from_le_bytes(bytes.try_into().ok()?)) as u64,
+        0x0b => i64::from(i32::from_le_bytes(bytes.try_into().ok()?)) as u64,
+        0x0c => u64::from_le_bytes(bytes.try_into().ok()?),
         _ => return None,
     };
     let value = match encoding & 0x70 {
-        0x00 => raw as u64,
-        0x10 => field_address.wrapping_add(raw as u64),
-        0x30 => data_base.wrapping_add(raw as u64),
+        0x00 => delta,
+        0x10 => field_address.wrapping_add(delta),
+        0x30 => data_base.wrapping_add(delta),
         _ => return None,
     };
     Some((value, offset + size))

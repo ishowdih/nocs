@@ -5,7 +5,7 @@
 //! pull in just the imports that are referenced, and memory access through
 //! computed pointers adds the `unsafe` import.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::binary::BinaryImage;
 use crate::decompile::emit::{
@@ -89,6 +89,37 @@ pub fn emit(
     }
     out.push_str("\npackage main\n\n");
 
+    // Assign unique package-level function names and remember the mapping so
+    // call sites stay in sync (the entry point is always emitted as `main`).
+    let mut function_output_names: Vec<String> = Vec::with_capacity(functions.len());
+    let mut function_names: HashMap<String, String> = HashMap::new();
+    let mut used_function_names: HashSet<String> = HashSet::new();
+    for (index, function) in functions.iter().enumerate() {
+        let is_main = Some(index) == main_index;
+        let base = if is_main {
+            "main".to_owned()
+        } else {
+            go_ident(&function.name)
+        };
+        let mut candidate = base.clone();
+        if used_function_names.contains(&candidate) {
+            let mut suffix = 2usize;
+            loop {
+                let next = format!("{base}_{suffix}");
+                if !used_function_names.contains(&next) {
+                    candidate = next;
+                    break;
+                }
+                suffix += 1;
+            }
+        }
+        used_function_names.insert(candidate.clone());
+        function_names
+            .entry(function.name.clone())
+            .or_insert_with(|| candidate.clone());
+        function_output_names.push(candidate);
+    }
+
     let mut imports: Vec<&str> = packages.into_iter().collect();
     imports.sort_unstable();
     if imports.len() == 1 {
@@ -118,15 +149,34 @@ pub fn emit(
 
     for (index, function) in functions.iter().enumerate() {
         let is_main = Some(index) == main_index;
+        let defined_labels: HashSet<String> = function
+            .statements
+            .iter()
+            .filter_map(|statement| match statement {
+                Stmt::Label(label) => Some(label.clone()),
+                _ => None,
+            })
+            .collect();
+        let used_labels: HashSet<String> = function
+            .statements
+            .iter()
+            .filter_map(|statement| match statement {
+                Stmt::Goto(target) | Stmt::IfGoto { target, .. } => Some(target.clone()),
+                _ => None,
+            })
+            .collect();
         let renderer = GoEmitter {
             is_main,
             returns_value: function.returns_value,
+            defined_labels: &defined_labels,
+            used_labels: &used_labels,
+            function_names: &function_names,
         };
         if is_main {
             out.push_str("func main() {\n");
         } else {
-            let name = go_ident(&function.name);
-            if function.name != name {
+            let name = &function_output_names[index];
+            if function.name != *name {
                 out.push_str(&format!("// Recovered from: {}\n", comment_safe(&function.name)));
             }
             let count = effective_param_count(function, &arities, false);
@@ -234,12 +284,15 @@ fn referenced_idents(functions: &[Function]) -> HashSet<String> {
     set
 }
 
-struct GoEmitter {
+struct GoEmitter<'a> {
     is_main: bool,
     returns_value: bool,
+    defined_labels: &'a HashSet<String>,
+    used_labels: &'a HashSet<String>,
+    function_names: &'a HashMap<String, String>,
 }
 
-impl GoEmitter {
+impl GoEmitter<'_> {
     fn expr(&self, expr: &Expr) -> String {
         match expr {
             Expr::Const(value) => go_const(*value),
@@ -262,14 +315,22 @@ impl GoEmitter {
                 None => format!("0x{address:x}"),
             },
             Expr::Bin { op, lhs, rhs } => {
-                format!("({} {} {})", self.expr(lhs), go_bin_symbol(*op), self.expr(rhs))
+                let lhs = self.expr(lhs);
+                let rhs = self.expr(rhs);
+                match op {
+                    BinOp::Shr => format!("(int64(uint64({lhs}) >> {rhs}))"),
+                    BinOp::Sar => format!("({lhs} >> {rhs})"),
+                    _ => format!("({lhs} {} {rhs})", go_bin_symbol(*op)),
+                }
             }
             Expr::Unary { op, expr } => {
                 let inner = self.expr(expr);
                 match op {
                     UnOp::Neg => format!("(-({inner}))"),
                     UnOp::BitNot => format!("(^({inner}))"),
-                    UnOp::Not => format!("(!({inner}))"),
+                    UnOp::Not => {
+                        format!("func() int64 {{ if ({inner}) == 0 {{ return 1 }}; return 0 }}()")
+                    }
                 }
             }
             Expr::Deref(expr) => {
@@ -278,10 +339,23 @@ impl GoEmitter {
             Expr::AddrOf(expr) => format!("&({})", self.expr(expr)),
             Expr::Call { name, args } => {
                 let rendered: Vec<String> = args.iter().map(|arg| self.expr(arg)).collect();
-                format!("{}({})", go_call_name(name), rendered.join(", "))
+                let callee = self
+                    .function_names
+                    .get(name)
+                    .cloned()
+                    .unwrap_or_else(|| go_call_name(name));
+                format!("{callee}({})", rendered.join(", "))
             }
             Expr::Cmp { op, lhs, rhs } => {
-                format!("({} {} {})", self.expr(lhs), go_cmp_symbol(*op), self.expr(rhs))
+                let lhs = self.expr(lhs);
+                let rhs = self.expr(rhs);
+                match op {
+                    CmpOp::Ult | CmpOp::Ule | CmpOp::Ugt | CmpOp::Uge => format!(
+                        "(uint64({lhs}) {} uint64({rhs}))",
+                        go_cmp_symbol(*op)
+                    ),
+                    _ => format!("({lhs} {} {rhs})", go_cmp_symbol(*op)),
+                }
             }
             Expr::Unknown(text) => format!("0 /* {} */", comment_safe(text)),
         }
@@ -300,7 +374,15 @@ impl GoEmitter {
 
     fn render_stmt(&self, statement: &Stmt, out: &mut String) {
         match statement {
-            Stmt::Label(label) => out.push_str(&format!("{label}:\n")),
+            Stmt::Label(label) => {
+                if self.used_labels.contains(label) {
+                    // Go requires a label to be referenced and followed by a
+                    // statement, even when it sits at the end of a block.
+                    out.push_str(&format!("{label}:\n    _ = 0\n"));
+                } else {
+                    out.push_str(&format!("    // label {label} (not referenced)\n"));
+                }
+            }
             Stmt::Assign { dst, value } => {
                 out.push_str(&format!("    {} = {}\n", go_ident(dst), self.expr(value)));
             }
@@ -313,9 +395,25 @@ impl GoEmitter {
             }
             Stmt::Eval(expr) => out.push_str(&format!("    {}\n", self.expr(expr))),
             Stmt::IfGoto { cond, target } => {
-                out.push_str(&format!("    if {} {{\n        goto {target}\n    }}\n", self.condition(cond)));
+                if self.defined_labels.contains(target) {
+                    out.push_str(&format!(
+                        "    if {} {{\n        goto {target}\n    }}\n",
+                        self.condition(cond)
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "    // if {} goto {target} (label outside function)\n",
+                        self.condition(cond)
+                    ));
+                }
             }
-            Stmt::Goto(target) => out.push_str(&format!("    goto {target}\n")),
+            Stmt::Goto(target) => {
+                if self.defined_labels.contains(target) {
+                    out.push_str(&format!("    goto {target}\n"));
+                } else {
+                    out.push_str(&format!("    // goto {target} (label outside function)\n"));
+                }
+            }
             Stmt::Return(Some(value)) => {
                 if self.is_main {
                     if matches!(value, Expr::Const(0)) {
@@ -409,7 +507,7 @@ fn go_bin_symbol(op: BinOp) -> &'static str {
         BinOp::Or => "|",
         BinOp::Xor => "^",
         BinOp::Shl => "<<",
-        BinOp::Shr => ">>",
+        BinOp::Shr | BinOp::Sar => ">>",
     }
 }
 

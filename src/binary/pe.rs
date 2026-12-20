@@ -124,20 +124,29 @@ impl PeHeaders {
         }
     }
 
-    fn rva_to_offset(&self, data: &[u8], rva: u32) -> Option<usize> {
+    fn rva_to_offset(&self, data: &[u8], rva: u32, needed: usize) -> Option<usize> {
         for index in 0..self.number_of_sections {
             let header = self
                 .sections_offset
                 .checked_add(usize::from(index).checked_mul(40)?)?;
-            let virtual_size = read_u32(data, header.checked_add(8)?)?;
             let virtual_address = read_u32(data, header.checked_add(12)?)?;
             let raw_size = read_u32(data, header.checked_add(16)?)?;
             let raw_pointer = read_u32(data, header.checked_add(20)?)?;
-            let span = virtual_size.max(raw_size);
-            if rva >= virtual_address && rva < virtual_address.saturating_add(span) {
-                let delta = rva - virtual_address;
-                let offset = usize::try_from(raw_pointer).ok()?.checked_add(delta as usize)?;
-                if offset < data.len() {
+            // Only bytes backed by the section's raw data are mapped; the
+            // virtual-only tail (virtual_size > raw_size) has no file bytes.
+            let start = u64::from(virtual_address);
+            let span = u64::from(raw_size);
+            let rva64 = u64::from(rva);
+            if rva64 >= start && rva64 < start.saturating_add(span) {
+                let delta = rva64 - start;
+                let needed64 = u64::try_from(needed.max(1)).ok()?;
+                if delta.checked_add(needed64)? > span {
+                    return None;
+                }
+                let offset = usize::try_from(raw_pointer)
+                    .ok()?
+                    .checked_add(usize::try_from(delta).ok()?)?;
+                if offset.checked_add(needed.max(1))? <= data.len() {
                     return Some(offset);
                 }
                 return None;
@@ -157,7 +166,7 @@ pub fn parse_imports(data: &[u8], image_base: u64, is_64: bool) -> Vec<PeImport>
     let Some((import_rva, _)) = headers.data_directory(data, 1) else {
         return Vec::new();
     };
-    let Some(mut descriptor) = headers.rva_to_offset(data, import_rva) else {
+    let Some(mut descriptor) = headers.rva_to_offset(data, import_rva, 20) else {
         return Vec::new();
     };
     let thunk_size = if is_64 { 8usize } else { 4usize };
@@ -178,7 +187,7 @@ pub fn parse_imports(data: &[u8], image_base: u64, is_64: bool) -> Vec<PeImport>
             break;
         }
         let library = headers
-            .rva_to_offset(data, name_rva)
+            .rva_to_offset(data, name_rva, 1)
             .and_then(|offset| read_c_string(data, offset))
             .unwrap_or_default();
         let thunk_rva = if original_thunk != 0 {
@@ -186,7 +195,7 @@ pub fn parse_imports(data: &[u8], image_base: u64, is_64: bool) -> Vec<PeImport>
         } else {
             first_thunk
         };
-        if let Some(mut thunk_offset) = headers.rva_to_offset(data, thunk_rva) {
+        if let Some(mut thunk_offset) = headers.rva_to_offset(data, thunk_rva, thunk_size) {
             for index in 0..65536usize {
                 let value = if is_64 {
                     read_u64(data, thunk_offset)
@@ -205,7 +214,7 @@ pub fn parse_imports(data: &[u8], image_base: u64, is_64: bool) -> Vec<PeImport>
                 let name = if ordinal {
                     format!("ordinal_{}", value & 0xffff)
                 } else {
-                    let Some(hint_name_offset) = headers.rva_to_offset(data, value as u32) else {
+                    let Some(hint_name_offset) = headers.rva_to_offset(data, value as u32, 2) else {
                         break;
                     };
                     match read_c_string(data, hint_name_offset.saturating_add(2)) {

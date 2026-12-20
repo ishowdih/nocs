@@ -178,31 +178,44 @@ fn find_modinfo(data: &[u8]) -> Option<String> {
 }
 
 /// Detect a CPython 3 bytecode header.
+///
+/// Classification requires a recognized magic; Python 3.6 has a 12-byte
+/// header with no PEP 552 flags field, while 3.7+ has a 16-byte header.
 #[must_use]
 pub fn detect_pyc(raw: &[u8]) -> Option<PycInfo> {
-    if raw.len() < 16 || raw[2] != b'\r' || raw[3] != b'\n' {
+    let magic: [u8; 4] = raw.get(0..4)?.try_into().ok()?;
+    let version = match &magic {
+        b"\x33\x0d\x0d\x0a" => "3.6",
+        b"\x42\x0d\x0d\x0a" => "3.7",
+        b"\x55\x0d\x0d\x0a" => "3.8",
+        b"\x61\x0d\x0d\x0a" => "3.9",
+        b"\x6f\x0d\x0d\x0a" => "3.10",
+        b"\xa7\x0d\x0d\x0a" => "3.11",
+        b"\xcb\x0d\x0d\x0a" => "3.12",
+        b"\xf3\x0d\x0d\x0a" => "3.13",
+        b"\x2b\x0e\x0d\x0a" => "3.14",
+        _ => return None,
+    };
+    if version == "3.6" {
+        if raw.len() < 12 {
+            return None;
+        }
+        return Some(PycInfo {
+            magic,
+            version: Some(version),
+            flags: 0,
+        });
+    }
+    if raw.len() < 16 {
         return None;
     }
     let flags = u32::from_le_bytes(raw.get(4..8)?.try_into().ok()?);
     if flags > 1 {
         return None;
     }
-    let magic: [u8; 4] = raw.get(0..4)?.try_into().ok()?;
-    let version = match &magic {
-        b"\x33\x0d\x0d\x0a" => Some("3.6"),
-        b"\x42\x0d\x0d\x0a" => Some("3.7"),
-        b"\x55\x0d\x0d\x0a" => Some("3.8"),
-        b"\x61\x0d\x0d\x0a" => Some("3.9"),
-        b"\x6f\x0d\x0d\x0a" => Some("3.10"),
-        b"\xa7\x0d\x0d\x0a" => Some("3.11"),
-        b"\xcb\x0d\x0d\x0a" => Some("3.12"),
-        b"\xf3\x0d\x0d\x0a" => Some("3.13"),
-        b"\x2b\x0e\x0d\x0a" => Some("3.14"),
-        _ => None,
-    };
     Some(PycInfo {
         magic,
-        version,
+        version: Some(version),
         flags,
     })
 }

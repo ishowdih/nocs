@@ -237,32 +237,31 @@ impl BinaryImage {
 
     /// Parse a binary already held in memory.
     pub fn from_bytes(path: PathBuf, raw: Vec<u8>) -> Result<Self> {
-        if let Some(pyc) = buildinfo::detect_pyc(&raw) {
-            let strings = strings::scan(&raw, &[]);
-            return Ok(Self {
-                path,
-                format: BinaryFormat::PythonBytecode,
-                arch: Architecture::Other,
-                bits: 64,
-                little_endian: true,
-                entry_point: 0,
-                image_base: 0,
-                sections: Vec::new(),
-                symbols: Vec::new(),
-                imports: Vec::new(),
-                libraries: Vec::new(),
-                strings,
-                go_buildinfo: None,
-                rich_header: None,
-                pyc_info: Some(pyc),
-                warnings: Vec::new(),
-                raw,
-            });
-        }
-
         let file = match object::File::parse(&*raw) {
             Ok(file) => file,
             Err(err) => {
+                if let Some(pyc) = buildinfo::detect_pyc(&raw) {
+                    let strings = strings::scan(&raw, &[]);
+                    return Ok(Self {
+                        path,
+                        format: BinaryFormat::PythonBytecode,
+                        arch: Architecture::Other,
+                        bits: 64,
+                        little_endian: true,
+                        entry_point: 0,
+                        image_base: 0,
+                        sections: Vec::new(),
+                        symbols: Vec::new(),
+                        imports: Vec::new(),
+                        libraries: Vec::new(),
+                        strings,
+                        go_buildinfo: None,
+                        rich_header: None,
+                        pyc_info: Some(pyc),
+                        warnings: Vec::new(),
+                        raw,
+                    });
+                }
                 let known_magic = looks_like_known_binary(&raw);
                 if known_magic {
                     return Err(Error::MalformedBinary(format!("{path:?}: {err}")));
@@ -517,8 +516,11 @@ impl BinaryImage {
             let Some(file_offset) = section.file_offset else {
                 continue;
             };
-            if offset >= file_offset && offset < file_offset + section.data.len() as u64 {
-                return Some(section.address + (offset - file_offset));
+            let Some(end) = file_offset.checked_add(section.data.len() as u64) else {
+                continue;
+            };
+            if offset >= file_offset && offset < end {
+                return Some(section.address.saturating_add(offset - file_offset));
             }
         }
         None
@@ -569,7 +571,6 @@ fn looks_like_known_binary(raw: &[u8]) -> bool {
         || raw.starts_with(&[0xfe, 0xed, 0xfa, 0xcf])
         || raw.starts_with(&[0xcf, 0xfa, 0xed, 0xfe])
         || raw.starts_with(&[0xca, 0xfe, 0xba, 0xbe])
-        || raw.starts_with(b"\0asm")
 }
 
 #[cfg(test)]

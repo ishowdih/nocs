@@ -51,7 +51,8 @@ struct Lifter<'a> {
     call_targets: Vec<String>,
     string_refs: Vec<String>,
     notes: Vec<String>,
-    compare: Option<(Expr, Expr, bool)>,
+    /// Comparison operands plus whether they came from `test` and the operand width in bits.
+    compare: Option<(Expr, Expr, bool, u32)>,
     temp_counter: usize,
     unsupported: usize,
 }
@@ -150,7 +151,7 @@ impl<'a> Lifter<'a> {
         let base = instruction.memory_base();
         let index = instruction.memory_index();
         let scale = instruction.memory_index_scale();
-        let displacement = signed_displacement(instruction);
+        let displacement = signed_displacement(instruction, self.bitness);
         let arg_offset: i64 = if self.bitness == 64 { 16 } else { 8 };
         let slot_size: i64 = if self.bitness == 64 { 8 } else { 4 };
 
@@ -182,7 +183,15 @@ impl<'a> Lifter<'a> {
         }
 
         if base == Register::None && index == Register::None {
-            let address = u64::try_from(displacement).unwrap_or(0);
+            // With no base or index this is an absolute address. In 32-bit
+            // mode it is an unsigned 32-bit value (so 0x80000000 must not be
+            // sign-extended); in 64-bit mode keep iced's raw displacement.
+            let raw = instruction.memory_displacement64();
+            let address = if self.bitness == 32 {
+                u64::from(raw as u32)
+            } else {
+                raw
+            };
             return MemRef::Global {
                 address,
                 name: self.global_name(address),
@@ -352,6 +361,38 @@ impl<'a> Lifter<'a> {
         self.write(dst, value);
     }
 
+    fn operand_bits(&self, instruction: &Instruction) -> u32 {
+        if instruction.op_count() == 0 {
+            return self.bitness;
+        }
+        match instruction.op_kind(0) {
+            OpKind::Register => (instruction.op0_register().size() as u32) * 8,
+            OpKind::Memory => (instruction.memory_size().size() as u32) * 8,
+            _ => self.bitness,
+        }
+    }
+
+    fn shift_op(&mut self, instruction: &Instruction, op: BinOp) {
+        if instruction.op_count() < 2 {
+            return;
+        }
+        let bits = self.operand_bits(instruction);
+        // x86 masks the shift count to 5 bits for 8/16/32-bit operands and
+        // 6 bits for 64-bit operands.
+        let mask = if bits >= 64 { 63 } else { 31 };
+        let src = self.eval_operand(instruction, 1);
+        let src = Expr::binary(BinOp::And, src, Expr::Const(mask));
+        let dst = self.destination(instruction, 0);
+        let lhs = match &dst {
+            Dst::Reg(reg) => self.read_reg(*reg),
+            Dst::Local(name) => Expr::Ident(name.clone()),
+            Dst::Arg(index) => Expr::Arg(*index),
+            Dst::Address(addr) => Expr::deref(addr.clone()),
+            Dst::Ignore => return,
+        };
+        self.write(dst, Expr::binary(op, lhs, src));
+    }
+
     fn gather_call_args(&mut self) -> Vec<Expr> {
         let mut args = Vec::new();
         if self.bitness == 64 {
@@ -366,11 +407,6 @@ impl<'a> Lifter<'a> {
             let mut pushed = std::mem::take(&mut self.push_stack);
             pushed.reverse();
             args.extend(pushed);
-        }
-        let mut extra = std::mem::take(&mut self.push_stack);
-        if !extra.is_empty() {
-            extra.reverse();
-            args.extend(extra);
         }
         args
     }
@@ -423,12 +459,11 @@ impl<'a> Lifter<'a> {
         temp
     }
 
-    fn resolve_direct_call(&mut self, target: u64) -> String {
+    fn resolve_direct_call(&mut self, target: u64, ip: u64) -> String {
         let name = self.resolver.resolve_call_target(target);
         if name.starts_with("sub_") && !self.resolver.function_names.contains_key(&target) {
             self.note(format!(
-                "call to unresolved address 0x{target:x} at 0x{:x}",
-                self.image.entry_point
+                "call to unresolved address 0x{target:x} at 0x{ip:x}"
             ));
         }
         name
@@ -482,7 +517,7 @@ impl<'a> Lifter<'a> {
                 OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64
             ) {
             let target = instruction.near_branch_target();
-            self.resolve_direct_call(target)
+            self.resolve_direct_call(target, ip)
         } else {
             self.indirect_call_name(instruction, ip)
         };
@@ -577,7 +612,8 @@ impl<'a> Lifter<'a> {
 
     fn branch_condition(&mut self, op: CmpOp) -> Expr {
         match self.compare.take() {
-            Some((lhs, rhs, is_test)) => {
+            Some((lhs, rhs, is_test, bits)) => {
+                let (lhs, rhs) = unsigned_operands(op, lhs, rhs, bits);
                 if is_test {
                     let combined = if lhs == rhs {
                         lhs
@@ -594,9 +630,10 @@ impl<'a> Lifter<'a> {
     }
 
     fn handle_setcc(&mut self, instruction: &Instruction, op: CmpOp) {
-        let Some((lhs, rhs, is_test)) = self.compare.clone() else {
+        let Some((lhs, rhs, is_test, bits)) = self.compare.clone() else {
             return;
         };
+        let (lhs, rhs) = unsigned_operands(op, lhs, rhs, bits);
         let condition = if is_test {
             let combined = if lhs == rhs {
                 lhs
@@ -625,13 +662,24 @@ impl<'a> Lifter<'a> {
             return false;
         }
         if flow == FlowControl::ConditionalBranch {
-            if let Some(op) = condition_operator(mnemonic) {
-                let condition = self.branch_condition(op);
-                let target = instruction.near_branch_target();
+            let target = instruction.near_branch_target();
+            let condition = if let Some(op) = condition_operator(mnemonic) {
+                self.branch_condition(op)
+            } else {
+                self.note(format!(
+                    "unsupported conditional branch `{mnemonic:?}` at 0x{ip:x}"
+                ));
+                Expr::Unknown(format!("condition {mnemonic:?}"))
+            };
+            if target >= range.start && target < range.end {
                 self.stmts.push(Stmt::IfGoto {
                     cond: condition,
                     target: format!("L_{target:x}"),
                 });
+            } else {
+                self.note(format!(
+                    "conditional branch at 0x{ip:x} targets 0x{target:x} outside function"
+                ));
             }
             return true;
         }
@@ -645,7 +693,7 @@ impl<'a> Lifter<'a> {
                 self.stmts.push(Stmt::Goto(format!("L_{target:x}")));
             } else if direct {
                 let args = self.gather_call_args();
-                let name = self.resolve_direct_call(target);
+                let name = self.resolve_direct_call(target, ip);
                 let temp = self.emit_call(name, args);
                 self.stmts
                     .push(Stmt::Return(Some(Expr::Ident(temp))));
@@ -748,8 +796,9 @@ impl<'a> Lifter<'a> {
             Mnemonic::And => self.binary_op(instruction, BinOp::And),
             Mnemonic::Or => self.binary_op(instruction, BinOp::Or),
             Mnemonic::Xor => self.binary_op(instruction, BinOp::Xor),
-            Mnemonic::Shl => self.binary_op(instruction, BinOp::Shl),
-            Mnemonic::Shr | Mnemonic::Sar => self.binary_op(instruction, BinOp::Shr),
+            Mnemonic::Shl => self.shift_op(instruction, BinOp::Shl),
+            Mnemonic::Shr => self.shift_op(instruction, BinOp::Shr),
+            Mnemonic::Sar => self.shift_op(instruction, BinOp::Sar),
             Mnemonic::Imul => self.handle_imul(instruction),
             Mnemonic::Neg | Mnemonic::Not => {
                 if instruction.op_count() < 1 {
@@ -797,14 +846,16 @@ impl<'a> Lifter<'a> {
                 if instruction.op_count() >= 2 {
                     let lhs = self.eval_operand(instruction, 0);
                     let rhs = self.eval_operand(instruction, 1);
-                    self.compare = Some((lhs, rhs, false));
+                    let bits = self.operand_bits(instruction);
+                    self.compare = Some((lhs, rhs, false, bits));
                 }
             }
             Mnemonic::Test => {
                 if instruction.op_count() >= 2 {
                     let lhs = self.eval_operand(instruction, 0);
                     let rhs = self.eval_operand(instruction, 1);
-                    self.compare = Some((lhs, rhs, true));
+                    let bits = self.operand_bits(instruction);
+                    self.compare = Some((lhs, rhs, true, bits));
                 }
             }
             Mnemonic::Push => {
@@ -837,6 +888,20 @@ impl<'a> Lifter<'a> {
             _ => {
                 if let Some(op) = setcc_operator(mnemonic) {
                     self.handle_setcc(instruction, op);
+                } else if matches!(
+                    mnemonic,
+                    Mnemonic::Seto
+                        | Mnemonic::Setno
+                        | Mnemonic::Sets
+                        | Mnemonic::Setns
+                        | Mnemonic::Setp
+                        | Mnemonic::Setnp
+                ) {
+                    self.note(format!(
+                        "unsupported conditional set `{mnemonic:?}` at 0x{ip:x}"
+                    ));
+                    let dst = self.destination(instruction, 0);
+                    self.write(dst, Expr::Unknown(format!("{mnemonic:?} result")));
                 } else {
                     self.unsupported += 1;
                     if self.unsupported <= 3 {
@@ -927,13 +992,42 @@ fn setcc_operator(mnemonic: Mnemonic) -> Option<CmpOp> {
     })
 }
 
-fn signed_displacement(instruction: &Instruction) -> i64 {
+fn signed_displacement(instruction: &Instruction, bitness: u32) -> i64 {
     let raw = instruction.memory_displacement64();
-    if raw <= u64::from(u32::MAX) {
+    let base = instruction.memory_base();
+    let index = instruction.memory_index();
+    // 32-bit addressing (native 32-bit mode or a 64-bit address-size
+    // override) stores a zero-extended disp32 that must be interpreted as a
+    // signed displacement. 64-bit addressing is already sign-extended by iced.
+    let address_32 = bitness == 32
+        || (base != Register::None && base.size() == 4)
+        || (index != Register::None && index.size() == 4);
+    if address_32 {
         i64::from(raw as u32 as i32)
     } else {
         raw as i64
     }
+}
+
+/// Zero-extend operands of unsigned comparisons to their instruction width.
+fn unsigned_operands(op: CmpOp, lhs: Expr, rhs: Expr, bits: u32) -> (Expr, Expr) {
+    if bits >= 64
+        || !matches!(
+            op,
+            CmpOp::Ult | CmpOp::Ule | CmpOp::Ugt | CmpOp::Uge
+        )
+    {
+        return (lhs, rhs);
+    }
+    let mask = match bits {
+        0..=8 => 0xff,
+        9..=16 => 0xffff,
+        _ => 0xffff_ffff,
+    };
+    (
+        Expr::binary(BinOp::And, lhs, Expr::Const(mask)),
+        Expr::binary(BinOp::And, rhs, Expr::Const(mask)),
+    )
 }
 
 fn gpr_name(reg: Register) -> String {

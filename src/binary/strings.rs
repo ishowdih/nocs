@@ -35,8 +35,11 @@ fn address_for_offset(sections: &[SectionInfo], offset: u64) -> u64 {
         let Some(file_offset) = section.file_offset else {
             continue;
         };
-        if offset >= file_offset && offset < file_offset + section.data.len() as u64 {
-            return section.address + (offset - file_offset);
+        let Some(end) = file_offset.checked_add(section.data.len() as u64) else {
+            continue;
+        };
+        if offset >= file_offset && offset < end {
+            return section.address.saturating_add(offset - file_offset);
         }
     }
     0

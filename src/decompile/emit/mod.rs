@@ -212,22 +212,19 @@ pub fn rust_ident(name: &str) -> String {
 }
 
 /// Turn a Go display name into an identifier computable in `package main`.
+///
+/// Dots and slashes are replaced so package-qualified symbols become valid
+/// package-level identifiers, and `main`/`main.main` become `main_main` to
+/// avoid colliding with the entry function emitted as `func main()`.
 #[must_use]
 pub fn go_ident(name: &str) -> String {
-    if let Some(rest) = name.strip_prefix("main.") {
-        return sanitize_identifier(rest);
+    let stripped = name.strip_prefix("main.").unwrap_or(name);
+    let ident = sanitize_identifier(&stripped.replace(['/', '.'], "_"));
+    if ident == "main" {
+        "main_main".to_owned()
+    } else {
+        ident
     }
-    if name.contains('/') {
-        return sanitize_identifier(&name.replace(['/', '.'], "_"));
-    }
-    if name.contains('.') {
-        return name
-            .split('.')
-            .map(sanitize_identifier)
-            .collect::<Vec<_>>()
-            .join(".");
-    }
-    sanitize_identifier(name)
 }
 
 /// Escape text as a double-quoted C string literal.

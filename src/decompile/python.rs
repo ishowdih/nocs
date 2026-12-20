@@ -115,7 +115,7 @@ fn emit_module(out: &mut String, module: &CodeInfo) {
             "def main():\n    \"\"\"Reconstructed module entry point.\"\"\"\n    return 0\n\n",
         );
     }
-    if module.children.iter().any(|child| child.name == "main") {
+    if module.children.is_empty() || module.children.iter().any(|child| child.name == "main") {
         out.push_str("if __name__ == \"__main__\":\n    main()\n");
     }
 }

@@ -19,8 +19,10 @@ pub enum BinOp {
     Xor,
     /// Shift left.
     Shl,
-    /// Logical shift right.
+    /// Logical (unsigned) shift right.
     Shr,
+    /// Arithmetic (signed) shift right.
+    Sar,
 }
 
 impl BinOp {
@@ -36,7 +38,7 @@ impl BinOp {
             Self::Or => "|",
             Self::Xor => "^",
             Self::Shl => "<<",
-            Self::Shr => ">>",
+            Self::Shr | Self::Sar => ">>",
         }
     }
 }
@@ -84,11 +86,10 @@ impl CmpOp {
         match self {
             Self::Eq => "==",
             Self::Ne => "!=",
-            Self::Lt => "<",
-            Self::Le => "<=",
-            Self::Gt => ">",
-            Self::Ge => ">=",
-            Self::Ult | Self::Ule | Self::Ugt | Self::Uge => "?",
+            Self::Lt | Self::Ult => "<",
+            Self::Le | Self::Ule => "<=",
+            Self::Gt | Self::Ugt => ">",
+            Self::Ge | Self::Uge => ">=",
         }
     }
 }
@@ -169,7 +170,7 @@ impl Expr {
     /// Build a binary expression with constant folding and identity rules.
     #[must_use]
     pub fn binary(op: BinOp, lhs: Expr, rhs: Expr) -> Self {
-        use BinOp::{Add, And, Div, Mul, Or, Shl, Shr, Sub, Xor};
+        use BinOp::{Add, And, Div, Mul, Or, Sar, Shl, Shr, Sub, Xor};
         if let (Expr::Const(a), Expr::Const(b)) = (&lhs, &rhs) {
             let value = match op {
                 Add => a.wrapping_add(*b),
@@ -186,6 +187,7 @@ impl Expr {
                 Xor => a ^ b,
                 Shl => a.wrapping_shl((*b as u32) & 63),
                 Shr => ((*a as u64).wrapping_shr((*b as u32) & 63)) as i64,
+                Sar => *a >> ((*b as u32) & 63),
             };
             return Self::Const(value);
         }
@@ -280,7 +282,7 @@ impl Expr {
                     }
                 }
             }
-            Shl | Shr => {
+            Shl | Shr | Sar => {
                 if matches!(&rhs, Expr::Const(0)) {
                     return lhs;
                 }

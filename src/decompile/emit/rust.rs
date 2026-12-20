@@ -230,19 +230,28 @@ impl REmitter<'_> {
                     format!("arg{index}")
                 }
             }
-            Expr::Str(text) => format!("{} as *const i8", rust_byte_string(text)),
+            Expr::Str(text) => format!("{}.as_ptr() as *const i8", rust_byte_string(text)),
             Expr::Addr { address, name } => match name {
                 Some(name) => format!("(&{}) as *const i64", rust_ident(name)),
                 None => format!("(0x{address:x}usize) as *const i64"),
             },
             Expr::Bin { op, lhs, rhs } => {
-                format!("({} {} {})", self.expr(lhs), bin_symbol(*op), self.expr(rhs))
+                let lhs = self.expr(lhs);
+                let rhs = self.expr(rhs);
+                match op {
+                    BinOp::Shr => {
+                        format!("(((({lhs}) as u64) >> ({rhs})) as i64)")
+                    }
+                    BinOp::Sar => format!("(({lhs}) >> ({rhs}))"),
+                    _ => format!("({lhs} {} {rhs})", bin_symbol(*op)),
+                }
             }
             Expr::Unary { op, expr } => {
                 let inner = self.expr(expr);
                 match op {
                     UnOp::Neg => format!("(-({inner}))"),
-                    UnOp::BitNot | UnOp::Not => format!("(!({inner}))"),
+                    UnOp::BitNot => format!("(!({inner}))"),
+                    UnOp::Not => format!("((({inner}) == 0) as i64)"),
                 }
             }
             Expr::Deref(expr) => format!("(*(({}) as *const i64))", self.expr(expr)),
@@ -273,6 +282,21 @@ impl REmitter<'_> {
         }
     }
 
+    fn condition(&self, expr: &Expr) -> String {
+        match expr {
+            Expr::Cmp { .. } => self.expr(expr),
+            Expr::Unknown(text) => format!("false /* {} */", comment_safe(text)),
+            Expr::Const(value) => {
+                if *value == 0 {
+                    "false".to_owned()
+                } else {
+                    "true".to_owned()
+                }
+            }
+            other => format!("({}) != 0", self.expr(other)),
+        }
+    }
+
     fn render_stmt(&self, statement: &Stmt, indent: &str, out: &mut String) {
         match statement {
             Stmt::Label(label) => out.push_str(&format!("{indent}// label {label}:\n")),
@@ -300,7 +324,7 @@ impl REmitter<'_> {
             Stmt::IfGoto { cond, target } => {
                 out.push_str(&format!(
                     "{indent}if {} {{\n{indent}    /* goto {target} */\n{indent}}}\n",
-                    self.expr(cond)
+                    self.condition(cond)
                 ));
             }
             Stmt::Goto(target) => out.push_str(&format!("{indent}// goto {target};\n")),
@@ -386,7 +410,7 @@ fn bin_symbol(op: BinOp) -> &'static str {
         BinOp::Or => "|",
         BinOp::Xor => "^",
         BinOp::Shl => "<<",
-        BinOp::Shr => ">>",
+        BinOp::Shr | BinOp::Sar => ">>",
     }
 }
 

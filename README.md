@@ -45,19 +45,19 @@ target/release/nocs
 
 On Windows:
 
-```powershell
+```text
 target\release\nocs.exe
 ```
 
 ## Usage
 
-```text
+```bash
 nocs <BINARY> [OPTIONS]
 ```
 
 By default, reconstructed source is written to stdout and nothing else is printed there.
 
-```sh
+```bash
 nocs ./hello
 ```
 
@@ -192,4 +192,4 @@ tests/           End-to-end CLI and per-language fixtures
 
 ## License
 
-Licensed under MIT 
+Licensed under MIT.

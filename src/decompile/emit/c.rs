@@ -98,12 +98,13 @@ pub fn emit_like(
         .or_else(|| functions.iter().position(|function| function.name == "main"));
 
     // Avoid duplicate output identifiers (for example duplicate `main`
-    // entries or identically named constructors).
+    // entries or identically named constructors), and record what was skipped.
     let mut emitted_flags = vec![true; functions.len()];
     let mut output_names: HashSet<String> = HashSet::new();
     if main_index.is_some() {
         output_names.insert("main".to_owned());
     }
+    let mut skipped_notes: Vec<String> = Vec::new();
     for (index, function) in functions.iter().enumerate() {
         if Some(index) == main_index {
             continue;
@@ -113,9 +114,19 @@ pub fn emit_like(
         } else {
             c_ident(&function.name)
         };
-        if !output_names.insert(output_name) {
+        if !output_names.insert(output_name.clone()) {
             emitted_flags[index] = false;
+            skipped_notes.push(format!(
+                "skipped function '{}' at 0x{:x}: duplicate output name '{}'",
+                function.name, function.address, output_name
+            ));
         }
+    }
+    for note in &skipped_notes {
+        out.push_str(&format!("// note: {}\n", comment_safe(note)));
+    }
+    if !skipped_notes.is_empty() {
+        out.push('\n');
     }
 
     // Extern declarations for callees that are not among the emitted functions.
@@ -189,7 +200,17 @@ pub fn emit_like(
         } else {
             effective_param_count(function, &arities, false)
         };
-        let locals = collect_locals(function, param_count, is_main, &external_globals);
+        let mut locals = collect_locals(function, param_count, is_main, &external_globals);
+        if is_main {
+            // `main` only declares argc/argv; additional recovered argument
+            // references (arg2, arg3, ...) need local declarations too.
+            for index in extra_main_args(function) {
+                let name = format!("arg{index}");
+                if !locals.contains(&name) {
+                    locals.push(name);
+                }
+            }
+        }
         for local in &locals {
             out.push_str(&format!("    int64_t {};\n", map_ident(local)));
         }
@@ -206,6 +227,43 @@ pub fn emit_like(
     }
 
     out
+}
+
+fn extra_main_args(function: &Function) -> Vec<u32> {
+    let mut indices = Vec::new();
+    for statement in &function.statements {
+        for_each_expr_in_stmt(statement, &mut |expr| {
+            collect_arg_indices(expr, &mut indices);
+        });
+    }
+    indices.retain(|index| *index >= 2);
+    indices.sort_unstable();
+    indices.dedup();
+    indices
+}
+
+fn collect_arg_indices(expr: &Expr, out: &mut Vec<u32>) {
+    match expr {
+        Expr::Arg(index) => out.push(*index),
+        Expr::Bin { lhs, rhs, .. } | Expr::Cmp { lhs, rhs, .. } => {
+            collect_arg_indices(lhs, out);
+            collect_arg_indices(rhs, out);
+        }
+        Expr::Unary { expr, .. } | Expr::Deref(expr) | Expr::AddrOf(expr) => {
+            collect_arg_indices(expr, out);
+        }
+        Expr::Call { args, .. } => {
+            for arg in args {
+                collect_arg_indices(arg, out);
+            }
+        }
+        Expr::Const(_)
+        | Expr::Float(_)
+        | Expr::Ident(_)
+        | Expr::Str(_)
+        | Expr::Addr { .. }
+        | Expr::Unknown(_) => {}
+    }
 }
 
 fn referenced_idents(functions: &[Function]) -> HashSet<String> {
@@ -298,7 +356,17 @@ impl CEmitter {
                 None => format!("((void *)0x{address:x}ULL)"),
             },
             Expr::Bin { op, lhs, rhs } => {
-                format!("({} {} {})", self.expr(lhs), bin_symbol(*op), self.expr(rhs))
+                let lhs = self.expr(lhs);
+                let rhs = self.expr(rhs);
+                match op {
+                    BinOp::Shr => {
+                        format!("((int64_t)(((uint64_t)({lhs})) >> ({rhs})))")
+                    }
+                    BinOp::Sar => {
+                        format!("((int64_t)({lhs}) >> ({rhs}))")
+                    }
+                    _ => format!("({lhs} {} {rhs})", bin_symbol(*op)),
+                }
             }
             Expr::Unary { op, expr } => {
                 let inner = self.expr(expr);
@@ -410,7 +478,7 @@ fn bin_symbol(op: BinOp) -> &'static str {
         BinOp::Or => "|",
         BinOp::Xor => "^",
         BinOp::Shl => "<<",
-        BinOp::Shr => ">>",
+        BinOp::Shr | BinOp::Sar => ">>",
     }
 }
 
