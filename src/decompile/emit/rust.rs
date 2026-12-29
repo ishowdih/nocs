@@ -2,8 +2,8 @@
 //!
 //! Recovered functions become `unsafe fn`s (the entry point becomes
 //! `fn main`), calls to imported C runtime symbols get `extern "C"`
-//! declarations with common libc signatures, and control flow without a Rust
-//! equivalent is preserved as structured comments.
+//! declarations with common libc signatures, and goto-based control flow is
+//! lowered to a small state machine so branches remain executable.
 
 use std::collections::{HashMap, HashSet};
 
@@ -178,9 +178,7 @@ pub fn emit(
         for note in &function.notes {
             out.push_str(&format!("{indent}// note: {}\n", comment_safe(note)));
         }
-        for statement in &function.statements {
-            renderer.render_stmt(statement, indent, &mut out);
-        }
+        renderer.render_statements(&function.statements, indent, &mut out);
         if is_main {
             out.push_str("    }\n");
         }
@@ -297,7 +295,138 @@ impl REmitter<'_> {
         }
     }
 
-    fn render_stmt(&self, statement: &Stmt, indent: &str, out: &mut String) {
+    fn render_statements(&self, statements: &[Stmt], indent: &str, out: &mut String) {
+        if statements.iter().any(|statement| {
+            matches!(statement, Stmt::IfGoto { .. } | Stmt::Goto(_))
+        }) {
+            self.render_control_flow(statements, indent, out);
+        } else {
+            for statement in statements {
+                self.render_simple_stmt(statement, indent, out);
+            }
+        }
+    }
+
+    /// Lower the IR's goto-based CFG to a Rust state machine. Rust has no
+    /// goto statement, but a loop and match preserve both forward and
+    /// backward branches without dropping the condition or target.
+    fn render_control_flow(&self, statements: &[Stmt], indent: &str, out: &mut String) {
+        let blocks = control_flow_blocks(statements);
+        let label_states: HashMap<String, u32> = blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(index, block)| {
+                block
+                    .label
+                    .map(|label| (label.to_owned(), index as u32))
+            })
+            .collect();
+        let loop_indent = format!("{indent}    ");
+        let match_indent = format!("{indent}        ");
+        let arm_indent = format!("{indent}            ");
+        let stmt_indent = arm_indent.clone();
+
+        out.push_str(&format!("{indent}let mut state = 0u32;\n"));
+        out.push_str(&format!("{indent}loop {{\n"));
+        out.push_str(&format!("{loop_indent}match state {{\n"));
+
+        for (index, block) in blocks.iter().enumerate() {
+            out.push_str(&format!("{match_indent}{index}u32 => {{\n"));
+            if let Some(label) = block.label {
+                out.push_str(&format!("{arm_indent}// label {label}\n"));
+            }
+            let mut terminated = false;
+            for statement in block.statements {
+                match statement {
+                    Stmt::IfGoto { cond, target } => {
+                        self.render_conditional_jump(
+                            cond,
+                            target,
+                            &label_states,
+                            &stmt_indent,
+                            out,
+                        );
+                    }
+                    Stmt::Goto(target) => {
+                        Self::render_unconditional_jump(
+                            target,
+                            &label_states,
+                            &stmt_indent,
+                            out,
+                        );
+                        terminated = true;
+                        break;
+                    }
+                    Stmt::Return(_) => {
+                        self.render_simple_stmt(statement, &stmt_indent, out);
+                        terminated = true;
+                        break;
+                    }
+                    Stmt::Label(label) => {
+                        out.push_str(&format!("{stmt_indent}// label {label}\n"));
+                    }
+                    _ => self.render_simple_stmt(statement, &stmt_indent, out),
+                }
+            }
+            if !terminated {
+                if index + 1 < blocks.len() {
+                    out.push_str(&format!(
+                        "{stmt_indent}state = {}u32;\n{stmt_indent}continue;\n",
+                        index + 1
+                    ));
+                } else {
+                    out.push_str(&format!("{stmt_indent}break;\n"));
+                }
+            }
+            out.push_str(&format!("{match_indent}}}\n"));
+        }
+        out.push_str(&format!("{match_indent}_ => break,\n"));
+        out.push_str(&format!("{loop_indent}}}\n"));
+        out.push_str(&format!("{indent}}}\n"));
+        if !self.is_main && self.returns_value {
+            // The wildcard match arm can leave the loop. Keep the function's
+            // return type well-formed even when no explicit value was lifted.
+            out.push_str(&format!("{indent}0i64\n"));
+        }
+    }
+
+    fn render_conditional_jump(
+        &self,
+        cond: &Expr,
+        target: &str,
+        label_states: &HashMap<String, u32>,
+        indent: &str,
+        out: &mut String,
+    ) {
+        if let Some(state) = label_states.get(target) {
+            out.push_str(&format!(
+                "{indent}if {} {{\n{indent}    state = {state}u32;\n{indent}    continue;\n{indent}}}\n",
+                self.condition(cond)
+            ));
+        } else {
+            out.push_str(&format!(
+                "{indent}// if {} goto {target} (label outside function)\n",
+                self.condition(cond)
+            ));
+        }
+    }
+
+    fn render_unconditional_jump(
+        target: &str,
+        label_states: &HashMap<String, u32>,
+        indent: &str,
+        out: &mut String,
+    ) {
+        if let Some(state) = label_states.get(target) {
+            out.push_str(&format!("{indent}state = {state}u32;\n{indent}continue;\n"));
+        } else {
+            out.push_str(&format!(
+                "{indent}// goto {target} (label outside function)\n{indent}break;\n"
+            ));
+        }
+    }
+
+    fn render_simple_stmt(&self, statement: &Stmt, indent: &str, out: &mut String) {
         match statement {
             Stmt::Label(label) => out.push_str(&format!("{indent}// label {label}:\n")),
             Stmt::Assign { dst, value } => {
@@ -321,13 +450,9 @@ impl REmitter<'_> {
                 ));
             }
             Stmt::Eval(expr) => out.push_str(&format!("{indent}{};\n", self.expr(expr))),
-            Stmt::IfGoto { cond, target } => {
-                out.push_str(&format!(
-                    "{indent}if {} {{\n{indent}    /* goto {target} */\n{indent}}}\n",
-                    self.condition(cond)
-                ));
+            Stmt::IfGoto { .. } | Stmt::Goto(_) => {
+                unreachable!("control flow is rendered by render_control_flow")
             }
-            Stmt::Goto(target) => out.push_str(&format!("{indent}// goto {target};\n")),
             Stmt::Return(Some(value)) => {
                 if self.is_main {
                     if matches!(value, Expr::Const(0)) {
@@ -361,6 +486,36 @@ impl REmitter<'_> {
             }
         }
     }
+}
+
+struct ControlFlowBlock<'a> {
+    label: Option<&'a str>,
+    statements: &'a [Stmt],
+}
+
+/// Split a linear IR statement list at labels. The first block starts at
+/// state zero; every subsequent label gets its own state.
+fn control_flow_blocks(statements: &[Stmt]) -> Vec<ControlFlowBlock<'_>> {
+    let mut starts = vec![0usize];
+    for (index, statement) in statements.iter().enumerate().skip(1) {
+        if matches!(statement, Stmt::Label(_)) {
+            starts.push(index);
+        }
+    }
+
+    let mut blocks = Vec::with_capacity(starts.len());
+    for (index, &start) in starts.iter().enumerate() {
+        let end = starts.get(index + 1).copied().unwrap_or(statements.len());
+        let (label, statement_start) = match statements.get(start) {
+            Some(Stmt::Label(label)) => (Some(label.as_str()), start + 1),
+            _ => (None, start),
+        };
+        blocks.push(ControlFlowBlock {
+            label,
+            statements: &statements[statement_start..end],
+        });
+    }
+    blocks
 }
 
 fn rust_const(value: i64) -> String {
@@ -425,5 +580,107 @@ fn cmp_symbol(op: CmpOp) -> &'static str {
     }
 }
 
-#[allow(dead_code)]
-fn _unused(_: HashMap<String, usize>) {}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::binary::{Architecture, BinaryFormat};
+
+    fn synthetic_image() -> BinaryImage {
+        BinaryImage {
+            path: "synthetic".into(),
+            format: BinaryFormat::Elf,
+            arch: Architecture::X86_64,
+            bits: 64,
+            little_endian: true,
+            entry_point: 0,
+            image_base: 0,
+            sections: Vec::new(),
+            symbols: Vec::new(),
+            imports: Vec::new(),
+            libraries: Vec::new(),
+            strings: Vec::new(),
+            go_buildinfo: None,
+            rich_header: None,
+            pyc_info: None,
+            warnings: Vec::new(),
+            raw: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn control_flow_becomes_executable_rust_states() {
+        let function = Function {
+            address: 0x1000,
+            size: 16,
+            name: "branch".to_owned(),
+            raw_name: None,
+            class: FunctionClass::User,
+            params: 1,
+            returns_value: true,
+            statements: vec![
+                Stmt::IfGoto {
+                    cond: Expr::cmp(CmpOp::Eq, Expr::Arg(0), Expr::Const(0)),
+                    target: "L_done".to_owned(),
+                },
+                Stmt::Assign {
+                    dst: "t0".to_owned(),
+                    value: Expr::Const(1),
+                },
+                Stmt::Goto("L_done".to_owned()),
+                Stmt::Label("L_done".to_owned()),
+                Stmt::Return(Some(Expr::Const(2))),
+            ],
+            instruction_count: 4,
+            call_targets: Vec::new(),
+            string_refs: Vec::new(),
+            notes: Vec::new(),
+        };
+        let source = emit(&synthetic_image(), &[function], &Resolver::default(), None);
+
+        assert!(source.contains("match state"), "source:\n{source}");
+        assert!(source.contains("state = 1u32"), "source:\n{source}");
+        assert!(source.contains("continue;"), "source:\n{source}");
+        assert!(source.contains("if "), "source:\n{source}");
+        assert!(source.contains("return 2i64;"), "source:\n{source}");
+        assert!(!source.contains("/* goto"), "source:\n{source}");
+    }
+
+    #[test]
+    fn backward_branch_reuses_its_label_state() {
+        let function = Function {
+            address: 0x1000,
+            size: 16,
+            name: "loop_fn".to_owned(),
+            raw_name: None,
+            class: FunctionClass::User,
+            params: 1,
+            returns_value: false,
+            statements: vec![
+                Stmt::Label("L_loop".to_owned()),
+                Stmt::Assign {
+                    dst: "t0".to_owned(),
+                    value: Expr::binary(
+                        BinOp::Add,
+                        Expr::Ident("t0".to_owned()),
+                        Expr::Const(1),
+                    ),
+                },
+                Stmt::IfGoto {
+                    cond: Expr::cmp(CmpOp::Ne, Expr::Arg(0), Expr::Const(0)),
+                    target: "L_loop".to_owned(),
+                },
+                Stmt::Return(None),
+            ],
+            instruction_count: 4,
+            call_targets: Vec::new(),
+            string_refs: Vec::new(),
+            notes: Vec::new(),
+        };
+        let source = emit(&synthetic_image(), &[function], &Resolver::default(), None);
+
+        assert!(source.contains("0u32 =>"), "source:\n{source}");
+        assert!(source.contains("state = 0u32;"), "source:\n{source}");
+        assert!(source.contains("continue;"), "source:\n{source}");
+    }
+}
+

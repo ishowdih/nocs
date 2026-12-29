@@ -50,7 +50,7 @@ pub struct DecompileStats {
     pub functions_emitted: usize,
     /// Runtime/boilerplate functions skipped.
     pub runtime_skipped: usize,
-    /// User functions skipped because of the emission cap.
+    /// User or entry functions skipped (duplicates, secondary entries, or the emission cap).
     pub user_skipped: usize,
     /// Machine instructions lifted for emitted functions.
     pub instructions: usize,
@@ -181,6 +181,14 @@ fn python_entry_symbol(image: &BinaryImage) -> Option<String> {
         .map(|symbol| symbol.name.clone())
 }
 
+#[derive(Clone, Copy)]
+enum NativeLanguage {
+    C,
+    Cpp,
+    Rust,
+    Go,
+}
+
 fn decompile_native(
     image: &BinaryImage,
     language: Language,
@@ -189,6 +197,17 @@ fn decompile_native(
     sink: &dyn Sink,
     file_name: String,
 ) -> Result<DecompileOutput> {
+    let native_language = match language {
+        Language::C => NativeLanguage::C,
+        Language::Cpp => NativeLanguage::Cpp,
+        Language::Rust => NativeLanguage::Rust,
+        Language::Go => NativeLanguage::Go,
+        Language::Python => {
+            return Err(Error::Decompile(
+                "Python sources are emitted by the bytecode/frozen pipeline".to_owned(),
+            ));
+        }
+    };
     let (spans, resolver) = functions::recover(image, language);
     diag!(
         sink,
@@ -241,17 +260,19 @@ fn decompile_native(
         selected.push(entry);
     }
     for span in entry_iter {
-        stats.runtime_skipped += 1;
+        // Secondary entries are user/entry functions, not runtime boilerplate.
+        stats.user_skipped += 1;
         detail!(
             sink,
-            "skipping secondary entry/runtime function {} at 0x{:x}",
+            "skipping secondary entry function {} at 0x{:x}",
             span.name,
             span.start
         );
     }
     for span in user_spans {
         if seen_names.contains(&span.name) {
-            stats.runtime_skipped += 1;
+            // Duplicate user definitions are not runtime functions either.
+            stats.user_skipped += 1;
             detail!(
                 sink,
                 "skipping duplicate definition {} at 0x{:x}",
@@ -306,22 +327,17 @@ fn decompile_native(
     }
     stats.functions_emitted = functions.len();
 
-    let source = match language {
-        Language::C => emit::c::emit(image, &functions, &resolver, compiler),
-        Language::Cpp => emit::cpp::emit(image, &functions, &resolver, compiler),
-        Language::Rust => emit::rust::emit(image, &functions, &resolver, compiler),
-        Language::Go => emit::go::emit(
+    let source = match native_language {
+        NativeLanguage::C => emit::c::emit(image, &functions, &resolver, compiler),
+        NativeLanguage::Cpp => emit::cpp::emit(image, &functions, &resolver, compiler),
+        NativeLanguage::Rust => emit::rust::emit(image, &functions, &resolver, compiler),
+        NativeLanguage::Go => emit::go::emit(
             image,
             &functions,
             &resolver,
             compiler,
             stats.runtime_skipped,
         ),
-        Language::Python => {
-            return Err(Error::Decompile(
-                "Python sources are emitted by the bytecode/frozen pipeline".to_owned(),
-            ));
-        }
     };
 
     if source.trim().is_empty() {
@@ -365,5 +381,60 @@ fn unsupported_arch_function(span: &FunctionSpan, arch: &str) -> Function {
         call_targets: Vec::new(),
         string_refs: Vec::new(),
         notes: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::binary::{Architecture, BinaryFormat, SectionInfo, SymbolInfo};
+    use crate::diag::Silent;
+
+    #[test]
+    fn secondary_entry_is_not_counted_as_runtime() {
+        let image = BinaryImage {
+            path: "synthetic".into(),
+            format: BinaryFormat::Elf,
+            arch: Architecture::X86_64,
+            bits: 64,
+            little_endian: true,
+            entry_point: 0x1000,
+            image_base: 0,
+            sections: vec![SectionInfo {
+                name: ".text".to_owned(),
+                address: 0x1000,
+                size: 0x11,
+                file_offset: Some(0),
+                data: vec![0xc3; 0x11],
+                executable: true,
+                writable: false,
+            }],
+            symbols: vec![SymbolInfo {
+                name: "main".to_owned(),
+                address: 0x1010,
+                size: 1,
+                is_function: true,
+                is_global: true,
+            }],
+            imports: Vec::new(),
+            libraries: Vec::new(),
+            strings: Vec::new(),
+            go_buildinfo: None,
+            rich_header: None,
+            pyc_info: None,
+            warnings: Vec::new(),
+            raw: Vec::new(),
+        };
+        let output = decompile(
+            &image,
+            Language::C,
+            &DecompileOptions::default(),
+            &Silent,
+        )
+        .unwrap();
+        assert_eq!(output.stats.functions_recovered, 2);
+        assert_eq!(output.stats.functions_emitted, 1);
+        assert_eq!(output.stats.runtime_skipped, 0);
+        assert_eq!(output.stats.user_skipped, 1);
     }
 }

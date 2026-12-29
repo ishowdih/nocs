@@ -94,7 +94,7 @@ pub fn run(cli: &Cli) -> anyhow::Result<()> {
 
     detail!(
         reporter,
-        "reconstruction stats: {} recovered, {} emitted, {} runtime skipped, {} over cap, {} instructions",
+        "reconstruction stats: {} recovered, {} emitted, {} runtime skipped, {} user/entry skipped, {} instructions",
         output.stats.functions_recovered,
         output.stats.functions_emitted,
         output.stats.runtime_skipped,

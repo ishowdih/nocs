@@ -55,7 +55,7 @@ impl fmt::Display for CompilerInfo {
 #[must_use]
 pub fn detect_compiler(image: &BinaryImage, language: Language) -> Option<CompilerInfo> {
     match language {
-        Language::Rust => detect_rust(image),
+        Language::Rust => rust_detect(image),
         Language::Go => detect_go(image),
         Language::Python => detect_python(image),
         Language::C | Language::Cpp => detect_native(image),
@@ -226,8 +226,8 @@ fn msvc_from_build(build: u16) -> CompilerInfo {
     match found {
         Some((_, toolset, visual_studio)) => CompilerInfo::new(
             "MSVC",
-            Some(format!("{toolset}.{build}")),
-            Some((*visual_studio).to_owned()),
+            Some((*toolset).to_owned()),
+            Some(format!("{visual_studio}; build {build}")),
             "Rich header",
         ),
         None => CompilerInfo::new(
@@ -239,7 +239,7 @@ fn msvc_from_build(build: u16) -> CompilerInfo {
     }
 }
 
-fn detect_rust(image: &BinaryImage) -> Option<CompilerInfo> {
+fn rust_detect(image: &BinaryImage) -> Option<CompilerInfo> {
     for entry in comment_entries(image) {
         if let Some(version) = token_after(&entry, "rustc version ") {
             return Some(CompilerInfo::new(
@@ -408,7 +408,8 @@ mod tests {
     fn maps_msvc_builds() {
         let info = msvc_from_build(33130);
         assert_eq!(info.name, "MSVC");
-        assert_eq!(info.version.as_deref(), Some("14.38.33130"));
+        assert_eq!(info.version.as_deref(), Some("14.38"));
+        assert!(info.details.as_deref().is_some_and(|details| details.contains("build 33130")));
         assert!(info.summary().contains("Visual Studio 2022 17.8"));
     }
 

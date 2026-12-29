@@ -165,15 +165,13 @@ impl<'a> Lifter<'a> {
                     let delta = displacement - arg_offset;
                     if delta % slot_size == 0 {
                         let slot = (delta / slot_size) as u32;
-                        // PE64 reserves home slots at [rbp+16..] for the four
-                        // register arguments, so slot indexes map directly.
-                        // SysV/Mach-O stack arguments start after the six
-                        // integer argument registers.
-                        if self.bitness == 64 && self.image.format != BinaryFormat::Pe {
-                            let stack_base = self.arg_regs.len() as u32;
-                            return MemRef::Arg(stack_base + slot);
-                        }
-                        return MemRef::Arg(slot);
+                        // The first stack slot follows the register argument
+                        // area. PE64 has four register home slots, while
+                        // SysV/Mach-O has six integer argument registers.
+                        // In 32-bit mode there are no register arguments, so
+                        // the base is zero as well.
+                        let stack_base = self.arg_regs.len() as u32;
+                        return MemRef::Arg(stack_base + slot);
                     }
                 }
             }
@@ -692,11 +690,15 @@ impl<'a> Lifter<'a> {
             if direct && target >= range.start && target < range.end {
                 self.stmts.push(Stmt::Goto(format!("L_{target:x}")));
             } else if direct {
-                let args = self.gather_call_args();
-                let name = self.resolve_direct_call(target, ip);
-                let temp = self.emit_call(name, args);
-                self.stmts
-                    .push(Stmt::Return(Some(Expr::Ident(temp))));
+                // A jump outside this function is not a call. In particular,
+                // do not invent a call result and a return value for a tail
+                // jump; preserve the boundary crossing as an explicit note.
+                self.note(format!(
+                    "unconditional branch at 0x{ip:x} targets 0x{target:x} outside function"
+                ));
+                self.stmts.push(Stmt::Comment(format!(
+                    "jmp 0x{target:x} (outside function; tail jump not reconstructed)"
+                )));
             } else {
                 self.stmts.push(Stmt::Return(None));
             }
@@ -1242,5 +1244,96 @@ fn expr_arg_max(expr: &Expr, max: &mut Option<u32>) {
         | Expr::Str(_)
         | Expr::Addr { .. }
         | Expr::Unknown(_) => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::decompile::ir::FunctionClass;
+
+    fn synthetic_image(format: BinaryFormat, code: Vec<u8>) -> BinaryImage {
+        BinaryImage {
+            path: "synthetic".into(),
+            format,
+            arch: Architecture::X86_64,
+            bits: 64,
+            little_endian: true,
+            entry_point: 0x1000,
+            image_base: 0,
+            sections: vec![SectionInfo {
+                name: ".text".to_owned(),
+                address: 0x1000,
+                size: code.len() as u64,
+                file_offset: Some(0),
+                data: code,
+                executable: true,
+                writable: false,
+            }],
+            symbols: Vec::new(),
+            imports: Vec::new(),
+            libraries: Vec::new(),
+            strings: Vec::new(),
+            go_buildinfo: None,
+            rich_header: None,
+            pyc_info: None,
+            warnings: Vec::new(),
+            raw: Vec::new(),
+        }
+    }
+
+    fn decode(code: &[u8]) -> Instruction {
+        let mut decoder = Decoder::with_ip(64, code, 0x1000, DecoderOptions::NONE);
+        let mut instruction = Instruction::default();
+        decoder.decode_out(&mut instruction);
+        assert!(!instruction.is_invalid());
+        instruction
+    }
+
+    #[test]
+    fn pe64_stack_slots_follow_register_arguments() {
+        let image = synthetic_image(BinaryFormat::Pe, Vec::new());
+        let resolver = Resolver::default();
+        let lifter = Lifter::new(&image, &resolver);
+
+        // mov rax, [rbp+0x10] and mov rax, [rbp+0x18]
+        let first = decode(&[0x48, 0x8b, 0x45, 0x10]);
+        let second = decode(&[0x48, 0x8b, 0x45, 0x18]);
+        assert!(matches!(lifter.memory_ref(&first), MemRef::Arg(4)));
+        assert!(matches!(lifter.memory_ref(&second), MemRef::Arg(5)));
+    }
+
+    #[test]
+    fn sysv_stack_slots_keep_their_six_register_base() {
+        let image = synthetic_image(BinaryFormat::Elf, Vec::new());
+        let resolver = Resolver::default();
+        let lifter = Lifter::new(&image, &resolver);
+        let instruction = decode(&[0x48, 0x8b, 0x45, 0x10]);
+        assert!(matches!(lifter.memory_ref(&instruction), MemRef::Arg(6)));
+    }
+
+    #[test]
+    fn external_jump_is_not_lifted_as_a_call() {
+        // jmp 0x2000 from 0x1000, outside the five-byte function range.
+        let image = synthetic_image(BinaryFormat::Elf, vec![0xe9, 0xfb, 0x0f, 0, 0]);
+        let resolver = Resolver::default();
+        let span = FunctionSpan {
+            start: 0x1000,
+            end: 0x1005,
+            name: "tail".to_owned(),
+            raw_name: None,
+            class: FunctionClass::User,
+            is_entry: false,
+        };
+        let function = lift_function(&image, &span, &resolver);
+
+        assert_eq!(function.call_targets, Vec::<String>::new());
+        assert!(!function
+            .statements
+            .iter()
+            .any(|statement| matches!(statement, Stmt::Return(Some(_)))));
+        assert!(function.statements.iter().any(|statement| {
+            matches!(statement, Stmt::Comment(text) if text.contains("outside function"))
+        }));
     }
 }

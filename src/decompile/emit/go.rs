@@ -207,6 +207,14 @@ pub fn emit(
         out.push_str("}\n\n");
     }
 
+    if main_index.is_none() {
+        // A Go executable must have a `main` function even when stripping
+        // removed every recovered entry-point symbol.
+        out.push_str(
+            "func main() {\n    // No entry point was recovered; add the application entry here.\n}\n\n",
+        );
+    }
+
     out
 }
 
@@ -519,5 +527,36 @@ fn go_cmp_symbol(op: CmpOp) -> &'static str {
         CmpOp::Le | CmpOp::Ule => "<=",
         CmpOp::Gt | CmpOp::Ugt => ">",
         CmpOp::Ge | CmpOp::Uge => ">=",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::binary::{Architecture, BinaryFormat};
+
+    #[test]
+    fn emits_a_main_function_when_no_entry_was_recovered() {
+        let image = BinaryImage {
+            path: "synthetic".into(),
+            format: BinaryFormat::Elf,
+            arch: Architecture::X86_64,
+            bits: 64,
+            little_endian: true,
+            entry_point: 0,
+            image_base: 0,
+            sections: Vec::new(),
+            symbols: Vec::new(),
+            imports: Vec::new(),
+            libraries: Vec::new(),
+            strings: Vec::new(),
+            go_buildinfo: None,
+            rich_header: None,
+            pyc_info: None,
+            warnings: Vec::new(),
+            raw: Vec::new(),
+        };
+        let source = emit(&image, &[], &Resolver::default(), None, 0);
+        assert!(source.contains("func main()"), "source:\n{source}");
     }
 }

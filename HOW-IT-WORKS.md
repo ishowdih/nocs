@@ -100,6 +100,7 @@ Each span gets a name via `names.rs` (demangling for Rust/C++/Go, sanitization f
 - keeps exactly one entry point, preferring a real `main`/`main.main` over the raw ELF/PE stub,
 - removes duplicate definitions by name,
 - stops at `--max-functions`, counting the rest as `user_skipped`.
+- counts secondary entries and duplicate user definitions as `user_skipped`, never as runtime boilerplate.
 
 The counters (`recovered`, `emitted`, `runtime_skipped`, `user_skipped`, `instructions`) become the `reconstruction stats:` diagnostic.
 

@@ -31,9 +31,7 @@ It is intended for interoperability, malware triage, legacy-code recovery, and l
 
 Requires Rust 1.85 or newer.
 
-```bash
-git clone https://github.com/ishowdih/nocs.git
-cd nocs
+```sh
 cargo build --release
 ```
 
@@ -45,19 +43,19 @@ target/release/nocs
 
 On Windows:
 
-```text
+```powershell
 target\release\nocs.exe
 ```
 
 ## Usage
 
-```bash
+```text
 nocs <BINARY> [OPTIONS]
 ```
 
 By default, reconstructed source is written to stdout and nothing else is printed there.
 
-```bash
+```sh
 nocs ./hello
 ```
 
@@ -192,4 +190,4 @@ tests/           End-to-end CLI and per-language fixtures
 
 ## License
 
-Licensed under MIT.
+Licensed under MIT OR Apache-2.0.

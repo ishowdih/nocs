@@ -128,6 +128,25 @@ fn is_native(image: &BinaryImage) -> bool {
     )
 }
 
+/// Whether stronger C++/Rust toolchain evidence makes the generic C native
+/// toolchain hint redundant.
+fn has_cpp_or_rust_toolchain(image: &BinaryImage) -> bool {
+    image.has_section(".rustc")
+        || image.contains_string("rustc version ")
+        || image.contains_string("libstdc++")
+        || image.contains_string("libc++")
+        || image.contains_string("msvcp")
+        || image.symbols.iter().any(|symbol| {
+            looks_rust_mangled(&symbol.name) || looks_cpp_mangled(&symbol.name)
+        })
+        || image.imports.iter().any(|import| {
+            let library = import.library.to_ascii_lowercase();
+            ["libstdc++", "libc++", "msvcp", "libc++abi"]
+                .iter()
+                .any(|needle| library.contains(needle))
+        })
+}
+
 /// Whether a symbol name uses Rust's legacy or v0 mangling with its hash marker.
 #[must_use]
 pub fn looks_rust_mangled(raw: &str) -> bool {
@@ -280,7 +299,7 @@ pub fn score_c(signals: &Signals<'_>) -> Vec<Evidence> {
             section.name == ".comment"
                 && String::from_utf8_lossy(&section.data).contains("clang version")
         });
-    if has_comment || image.rich_header.is_some() {
+    if (has_comment || image.rich_header.is_some()) && !has_cpp_or_rust_toolchain(image) {
         let toolchain = if image.rich_header.is_some() && !has_comment {
             "MSVC toolchain fingerprint"
         } else {
@@ -757,7 +776,7 @@ pub fn score_python(signals: &Signals<'_>) -> Vec<Evidence> {
             format!("Python runtime/package string (`{marker}`)"),
         ));
     }
-    if !matches!(image.format, BinaryFormat::PythonBytecode)
+    if image.pyc_info.is_none()
         && PYC_MAGICS
             .iter()
             .any(|magic| signals.raw_has(magic))
@@ -818,5 +837,70 @@ mod tests {
         assert!(!looks_cpp_mangled("_ZN4core3fmt5write17h1234567890abcdefE"));
         assert!(!looks_cpp_mangled("plain_c_symbol"));
         assert!(looks_cpp_mangled("?func@@YAHXZ"));
+    }
+
+    fn bare_image(format: BinaryFormat) -> BinaryImage {
+        BinaryImage {
+            path: "synthetic".into(),
+            format,
+            arch: crate::binary::Architecture::X86_64,
+            bits: 64,
+            little_endian: true,
+            entry_point: 0,
+            image_base: 0,
+            sections: Vec::new(),
+            symbols: Vec::new(),
+            imports: Vec::new(),
+            libraries: Vec::new(),
+            strings: Vec::new(),
+            go_buildinfo: None,
+            rich_header: None,
+            pyc_info: None,
+            warnings: Vec::new(),
+            raw: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn native_toolchain_hint_yields_to_cpp_markers() {
+        let mut image = bare_image(BinaryFormat::Elf);
+        image.sections.push(crate::binary::SectionInfo {
+            name: ".comment".to_owned(),
+            address: 0,
+            size: 16,
+            file_offset: Some(0),
+            data: b"GCC: (GNU) 13.2.0\0".to_vec(),
+            executable: false,
+            writable: false,
+        });
+        image.symbols.push(crate::binary::SymbolInfo {
+            name: "_ZN5Shape4areaEv".to_owned(),
+            address: 0x1000,
+            size: 1,
+            is_function: true,
+            is_global: true,
+        });
+        let evidence = score_c(&Signals::new(&image));
+        assert!(!evidence
+            .iter()
+            .any(|item| item.signal == "c.native_toolchain"));
+    }
+
+    #[test]
+    fn known_pyc_header_suppresses_embedded_magic_hint() {
+        let mut image = bare_image(BinaryFormat::Elf);
+        image.pyc_info = Some(crate::binary::PycInfo {
+            magic: [0xcb, 0x0d, 0x0d, 0x0a],
+            version: Some("3.12"),
+            flags: 0,
+        });
+        image.raw = vec![0xcb, 0x0d, 0x0d, 0x0a];
+        let evidence = score_python(&Signals::new(&image));
+        assert!(evidence
+            .iter()
+            .any(|item| item.signal == "python.pyc_magic"));
+        assert!(!evidence
+            .iter()
+            .any(|item| item.signal == "python.embedded_pyc"));
     }
 }

@@ -210,7 +210,9 @@ pub fn detect_pyc(raw: &[u8]) -> Option<PycInfo> {
         return None;
     }
     let flags = u32::from_le_bytes(raw.get(4..8)?.try_into().ok()?);
-    if flags > 1 {
+    // PEP 552 defines bit 0 as hash-based and bit 1 as check_source.
+    // Other bits are reserved and must be zero.
+    if flags & !0b11_u32 != 0 {
         return None;
     }
     Some(PycInfo {
@@ -250,6 +252,21 @@ mod tests {
         data.extend_from_slice(&[0xe3, 0, 0, 0, 0, 0, 0, 0]);
         let info = detect_pyc(&data).unwrap();
         assert_eq!(info.version, Some("3.12"));
+    }
+
+    #[test]
+    fn accepts_pep552_check_source_flags() {
+        let with_flags = |flags: u32| {
+            let mut data = vec![0xcb, 0x0d, 0x0d, 0x0a];
+            data.extend_from_slice(&flags.to_le_bytes());
+            data.extend_from_slice(&[0; 8]);
+            data
+        };
+        for flags in [1, 2, 3] {
+            let info = detect_pyc(&with_flags(flags)).unwrap();
+            assert_eq!(info.flags, flags);
+        }
+        assert!(detect_pyc(&with_flags(4)).is_none());
     }
 
     #[test]

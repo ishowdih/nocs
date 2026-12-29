@@ -193,3 +193,27 @@ fn language_override_switches_emitter_on_known_binary() {
     assert!(source.contains("pub unsafe fn helper2("));
     assert!(!source.contains("#include <stdint.h>"));
 }
+
+#[test]
+fn rust_emitter_preserves_lifted_branches() {
+    let dir = tempfile::tempdir().unwrap();
+    // test edi, edi; je L_done; mov eax, 1; jmp L_done; L_done: ret
+    let code = vec![
+        0x85, 0xff, 0x74, 0x07, 0xb8, 0x01, 0x00, 0x00, 0x00, 0xeb, 0x00, 0xc3,
+    ];
+    let bytes = build_elf(
+        0x0040_1000,
+        vec![SectionSpec::exec(".text", 0x0040_1000, code)],
+        vec![SymSpec::func("main", 0x0040_1000, 12)],
+    );
+    let path = write_fixture(dir.path(), "branch.bin", &bytes);
+    let out = run_args(&[path_arg(&path), "--language", "rust"]);
+    assert!(out.status.success(), "stderr: {}", stderr_text(&out));
+    let source = stdout_text(&out);
+
+    assert!(source.contains("fn main()"), "source:\n{source}");
+    assert!(source.contains("match state"), "source:\n{source}");
+    assert!(source.contains("state ="), "source:\n{source}");
+    assert!(source.contains("if "), "source:\n{source}");
+    assert!(!source.contains("/* goto"), "source:\n{source}");
+}

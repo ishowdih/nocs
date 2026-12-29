@@ -8,7 +8,7 @@ use crate::decompile::emit::{
     effective_param_count, for_each_expr_in_stmt, header_lines,
 };
 use crate::decompile::functions::Resolver;
-use crate::decompile::ir::{BinOp, CmpOp, Expr, Function, FunctionClass, Stmt, UnOp};
+use crate::decompile::ir::{BinOp, CmpOp, Expr, Function, Stmt, UnOp};
 use crate::detect::{CompilerInfo, Language};
 
 const KNOWN_C_FUNCTIONS: &[&str] = &[
@@ -92,10 +92,12 @@ pub fn emit_like(
     }
 
     let arities = call_arities(functions);
-    let main_index = functions
-        .iter()
-        .position(|function| function.class == FunctionClass::Entry)
-        .or_else(|| functions.iter().position(|function| function.name == "main"));
+    // Only a function actually named `main` reserves the C entry-point name.
+    // An arbitrary entry stub must not cause a real user function named
+    // `main` to be discarded as a duplicate.
+    let main_index = functions.iter().position(|function| {
+        function.name == "main" || (cpp && function.name.trim_start_matches('_') == "main")
+    });
 
     // Avoid duplicate output identifiers (for example duplicate `main`
     // entries or identically named constructors), and record what was skipped.
@@ -490,5 +492,66 @@ fn cmp_symbol(op: CmpOp) -> &'static str {
         CmpOp::Le | CmpOp::Ule => "<=",
         CmpOp::Gt | CmpOp::Ugt => ">",
         CmpOp::Ge | CmpOp::Uge => ">=",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::binary::{Architecture, BinaryFormat};
+    use crate::decompile::ir::FunctionClass;
+
+    fn synthetic_image() -> BinaryImage {
+        BinaryImage {
+            path: "synthetic".into(),
+            format: BinaryFormat::Elf,
+            arch: Architecture::X86_64,
+            bits: 64,
+            little_endian: true,
+            entry_point: 0,
+            image_base: 0,
+            sections: Vec::new(),
+            symbols: Vec::new(),
+            imports: Vec::new(),
+            libraries: Vec::new(),
+            strings: Vec::new(),
+            go_buildinfo: None,
+            rich_header: None,
+            pyc_info: None,
+            warnings: Vec::new(),
+            raw: Vec::new(),
+        }
+    }
+
+    fn function(name: &str, class: FunctionClass) -> Function {
+        Function {
+            address: 0x1000,
+            size: 1,
+            name: name.to_owned(),
+            raw_name: None,
+            class,
+            params: 0,
+            returns_value: false,
+            statements: vec![Stmt::Return(None)],
+            instruction_count: 1,
+            call_targets: Vec::new(),
+            string_refs: Vec::new(),
+            notes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn non_main_entry_does_not_drop_real_main() {
+        let image = synthetic_image();
+        let resolver = Resolver::default();
+        let functions = vec![
+            function("entry", FunctionClass::Entry),
+            function("main", FunctionClass::User),
+        ];
+        let source = emit_like(&image, &functions, &resolver, None, false);
+
+        assert!(source.contains("void entry(void)"), "source:\n{source}");
+        assert!(source.contains("int main(int argc, char **argv)"), "source:\n{source}");
+        assert!(!source.contains("duplicate output name 'main'"), "source:\n{source}");
     }
 }

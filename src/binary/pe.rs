@@ -212,15 +212,20 @@ pub fn parse_imports(data: &[u8], image_base: u64, is_64: bool) -> Vec<PeImport>
                     value & (1 << 31) != 0
                 };
                 let name = if ordinal {
-                    format!("ordinal_{}", value & 0xffff)
+                    Some(format!("ordinal_{}", value & 0xffff))
                 } else {
-                    let Some(hint_name_offset) = headers.rva_to_offset(data, value as u32, 2) else {
-                        break;
-                    };
-                    match read_c_string(data, hint_name_offset.saturating_add(2)) {
-                        Some(name) => name,
+                    headers
+                        .rva_to_offset(data, value as u32, 2)
+                        .and_then(|offset| read_c_string(data, offset.saturating_add(2)))
+                };
+                let Some(name) = name else {
+                    // Skip only the malformed entry. The next thunk may still
+                    // contain a valid import for this library.
+                    thunk_offset = match thunk_offset.checked_add(thunk_size) {
+                        Some(offset) => offset,
                         None => break,
-                    }
+                    };
+                    continue;
                 };
                 let slot_delta = u64::try_from(index)
                     .ok()
@@ -300,6 +305,18 @@ pub fn parse_rich_header(data: &[u8]) -> Option<RichHeader> {
 mod tests {
     use super::*;
 
+    fn put_u16(data: &mut [u8], offset: usize, value: u16) {
+        data[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn put_u32(data: &mut [u8], offset: usize, value: u32) {
+        data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn put_u64(data: &mut [u8], offset: usize, value: u64) {
+        data[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+    }
+
     #[test]
     fn rejects_non_pe_data() {
         assert!(parse_imports(b"not a pe", 0, true).is_empty());
@@ -327,5 +344,46 @@ mod tests {
         assert_eq!(rich.key, key);
         assert_eq!(rich.max_build(), Some(33130));
         assert_eq!(rich.entries[0].product_id, 0x00e0);
+    }
+
+    #[test]
+    fn skips_bad_import_name_and_continues_thunk_table() {
+        let mut data = vec![0u8; 0x800];
+        data[0..2].copy_from_slice(b"MZ");
+        put_u32(&mut data, 0x3c, 0x80);
+        data[0x80..0x84].copy_from_slice(b"PE\0\0");
+
+        let coff = 0x84;
+        put_u16(&mut data, coff + 2, 1); // one section
+        put_u16(&mut data, coff + 16, 0xf0); // PE32+ optional header size
+        let optional = coff + 20;
+        put_u16(&mut data, optional, 0x20b);
+        put_u32(&mut data, optional + 108, 16); // data directories
+        let sections = optional + 0xf0;
+        put_u32(&mut data, sections + 12, 0x1000); // section RVA
+        put_u32(&mut data, sections + 16, 0x400); // raw size
+        put_u32(&mut data, sections + 20, 0x200); // raw file offset
+
+        // Import directory: one descriptor at RVA 0x1000.
+        put_u32(&mut data, optional + 112 + 8, 0x1000);
+        put_u32(&mut data, optional + 112 + 8 + 4, 20);
+        put_u32(&mut data, 0x200, 0x1100); // OriginalFirstThunk
+        put_u32(&mut data, 0x20c, 0x1200); // library name
+        put_u32(&mut data, 0x210, 0x1180); // FirstThunk / IAT
+        data[0x400..0x40d].copy_from_slice(b"KERNEL32.dll\0");
+
+        // The first name is empty (unreadable); the second is valid.
+        put_u64(&mut data, 0x300, 0x1300);
+        put_u64(&mut data, 0x308, 0x1320);
+        put_u16(&mut data, 0x500, 0);
+        data[0x502] = 0;
+        put_u16(&mut data, 0x520, 0);
+        data[0x522..0x52f].copy_from_slice(b"GoodFunction\0");
+
+        let imports = parse_imports(&data, 0x1400_0000, true);
+        assert_eq!(imports.len(), 1);
+        assert_eq!(imports[0].name, "GoodFunction");
+        assert_eq!(imports[0].library, "KERNEL32.dll");
+        assert_eq!(imports[0].slot, 0x1400_0000 + 0x1180 + 8);
     }
 }

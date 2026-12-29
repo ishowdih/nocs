@@ -1,10 +1,10 @@
 [package]
 name = "nocs"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 rust-version = "1.85"
 description = "nocs (no closed source) — detect the language of a binary and decompile it back into readable source code"
-license = "MIT OR Apache-2.0"
+license = "MIT"
 repository = "https://github.com/ishowdih/nocs"
 publish = false
 
