@@ -1,4 +1,5 @@
 # nocs — no closed source
+<img width="1032" height="144" alt="nocs" src="https://github.com/user-attachments/assets/ee3a3a22-6e7d-4671-859d-2f549675a17d" />
 
 `nocs` is a safe-Rust command-line tool that inspects compiled binaries, identifies the source language they were built from, fingerprints the compiler or packaging toolchain, and reconstructs readable source code on a best-effort basis.
 
